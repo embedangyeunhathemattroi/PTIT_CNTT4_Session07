@@ -1,0 +1,41 @@
+import {spawn} from 'node:child_process';
+import {DatabaseSync} from 'node:sqlite';
+import {copyFileSync, existsSync, unlinkSync} from 'node:fs';
+
+const dbPath = new URL('../app/server/data.db', import.meta.url);
+const backup = new URL('../app/server/data.test-backup.db', import.meta.url);
+if (existsSync(dbPath)) copyFileSync(dbPath, backup);
+const server = spawn(process.execPath, ['server/index.js'], {cwd: new URL('../app/', import.meta.url), stdio: 'ignore', env: {...process.env, PORT: '5292'}});
+const wait = async () => { for (let i = 0; i < 50; i++) { try { await fetch('http://localhost:5292/api/rooms'); return; } catch { await new Promise(r => setTimeout(r, 100)); } } throw Error('Server không chạy'); };
+const api = async (path, method = 'GET', body) => { const response = await fetch('http://localhost:5292' + path, {method, body: body && JSON.stringify(body)}); return {status: response.status, body: await response.json()}; };
+const assert = (condition, label) => { if (!condition) throw Error(label); console.log('ĐẠT:', label); };
+try {
+  await wait();
+  const db = new DatabaseSync(dbPath);
+  const base = {roomId: 1, owner: 'Nam', title: 'Chuỗi kiểm thử', date: '2027-02-01', startTime: '09:00', endTime: '10:00'};
+  assert((await api('/api/bookings', 'POST', {...base, repeatWeeks: 13})).status === 400, '13 tuần bị từ chối');
+  assert((await api('/api/bookings', 'POST', {...base, date: '2026-12-01', repeatWeeks: 2})).status === 400, 'ngày quá khứ bị từ chối');
+  assert((await api('/api/bookings', 'POST', {...base, repeatWeeks: 3})).status === 201, 'tạo chuỗi 3 tuần');
+  let list = (await api('/api/bookings?owner=Nam')).body.filter(x => x.title === base.title);
+  assert(list.length === 3 && list.every(x => x.seriesId), 'ba buổi có liên kết chuỗi');
+  const changed = await api(`/api/bookings/${list[1].id}/reschedule`, 'PATCH', {startTime: '10:00', endTime: '11:00'});
+  assert(changed.status === 200 && changed.body.booking.seriesId === list[0].seriesId, 'đổi giờ giữ liên kết chuỗi');
+  list = (await api('/api/bookings?owner=Nam')).body.filter(x => x.title === base.title);
+  assert((await api(`/api/bookings/${list[1].id}/cancel?scope=following`, 'PATCH')).status === 200, 'hủy từ tuần 2');
+  list = (await api('/api/bookings?owner=Nam')).body.filter(x => x.title === base.title);
+  assert(list.length === 1 && list[0].date === base.date, 'tuần 1 giữ, tuần 2-3 mất');
+  const historical = db.prepare('SELECT id, cancelled_at FROM bookings WHERE id = 1').get();
+  assert((await api(`/api/bookings/${historical.id}/cancel`, 'PATCH')).status === 400, 'cấm hủy buổi đã qua');
+  assert(db.prepare('SELECT cancelled_at FROM bookings WHERE id = 1').get().cancelled_at === historical.cancelled_at, 'lịch sử không bị sửa');
+  const today = new Date().toLocaleDateString('en-CA', {timeZone: 'Asia/Bangkok'});
+  const early = db.prepare('INSERT INTO bookings (room_id, owner, title, date, start_time, end_time) VALUES (?, ?, ?, ?, ?, ?)').run(2, 'Nam', 'Đã họp hôm nay', today, '00:00', '00:01');
+  assert((await api(`/api/bookings/${early.lastInsertRowid}/cancel`, 'PATCH')).status === 400, 'buổi đã kết thúc hôm nay không bị hủy');
+  const conflictBase = {...base, title: 'Trùng tuần 2', date: '2027-03-01'};
+  await api('/api/bookings', 'POST', {...conflictBase, date: '2027-03-08'});
+  const conflict = await api('/api/bookings', 'POST', {...conflictBase, repeatWeeks: 3});
+  assert(conflict.status === 409 && conflict.body.busyDates.length === 1 && conflict.body.availableDates.length === 2, 'liệt kê tuần trùng, chưa đặt gì');
+  assert(!db.prepare("SELECT id FROM bookings WHERE title = 'Trùng tuần 2' AND date = '2027-03-01'").get(), 'trước xác nhận không ghi tuần trống');
+  const partial = await api('/api/bookings', 'POST', {...conflictBase, repeatWeeks: 3, conflictChoice: 'available'});
+  assert(partial.status === 201 && partial.body.createdCount === 2, 'xác nhận ghi hai tuần trống');
+  db.close();
+} finally { server.kill(); await new Promise(r => setTimeout(r, 200)); if (existsSync(backup)) { copyFileSync(backup, dbPath); unlinkSync(backup); } else if (existsSync(dbPath)) unlinkSync(dbPath); }
